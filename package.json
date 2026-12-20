@@ -1,0 +1,17 @@
+{
+  "name": "flow-agent-dev-tools",
+  "private": true,
+  "packageManager": "pnpm@12.8.1",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "description": "Dev-only tooling manifest. Not part of the product: Flow Agent ships no Node runtime.",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "tooling:test": "node scripts/run-python.mjs -m unittest discover -s tests -p \"test_*.py\"",
+    "docs:render-check": "node scripts/check-html-render.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}

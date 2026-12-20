@@ -1,0 +1,474 @@
+name: CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      mac_flow_owned_write_protection_evaluation:
+        description: Run the experimental Mac guard probe (not release proof)
+        type: boolean
+        default: false
+  pull_request:
+    branches: [main]
+  # Topic branches run through their pull request, or on request before one exists, so a commit
+  # never starts two runs that compete for the macOS runners.
+  push:
+    branches:
+      - main
+
+# A newer push or pull request update cancels its earlier run; every main commit keeps its own.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # CLI-argument glue and evidence-only code (TESTING.md coverage gate).
+  COVERAGE_EXCLUSIONS: '((^|[\\/])(tests?|src[\\/]tests\.rs)([\\/]|$)|flow-agent[\\/]flow-agent-cli[\\/]src[\\/](main|parsing)\.rs$|flow-agent[\\/]flow-agent-core[\\/]src[\\/]runtime[\\/](m11_budget_evidence|m12_startup_evidence)(\.rs|[\\/])|flow-agent[\\/]flow-agent-core[\\/]src[\\/]runtime[\\/]tool_runner[\\/]unix_process(\.rs|[\\/]))'
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, xcode-27]
+    steps:
+      - &checkout
+        name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - &node
+        name: Install pinned Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+
+      - name: Check Node version
+        shell: pwsh
+        run: |
+          $expectedNode = (Get-Content -Raw .node-version).Trim()
+          if ((node --version) -ne "v$expectedNode") {
+            throw "Node $expectedNode must be active for CI gates"
+          }
+
+      - &mac-host
+        name: Check native Mac host
+        if: matrix.os == 'xcode-27'
+        run: node scripts/run-python.mjs -c 'from scripts.m12_native import native_host; native_host()'
+
+      - name: Run repository tooling tests
+        run: node scripts/run-python.mjs -m unittest discover -s tests -p "test_*.py"
+
+      - &rust
+        name: Select pinned Rust
+        shell: pwsh
+        run: |
+          $toolchain = node scripts/run-python.mjs -c "import tomllib; print(tomllib.load(open('rust-toolchain.toml', 'rb'))['toolchain']['channel'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $escapedToolchain = [regex]::Escape($toolchain)
+          if ((rustc --version) -notmatch "^rustc $escapedToolchain ") {
+            throw "Rust $toolchain must be active for CI gates"
+          }
+
+      - name: Install check tools
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+
+      - name: Install pinned lychee
+        shell: bash
+        env:
+          LYCHEE_VERSION: 0.24.2
+          # The SHA-256 of each lychee archive for that release.
+          LYCHEE_LINUX_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
+          LYCHEE_MACOS_ARM64_SHA256: c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) target=x86_64-unknown-linux-gnu; sha="$LYCHEE_LINUX_SHA256" ;;
+            macOS-ARM64) target=aarch64-apple-darwin; sha="$LYCHEE_MACOS_ARM64_SHA256" ;;
+            *) echo "no pinned lychee archive for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          archive="lychee-$target.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/lycheeverse/lychee/releases/download/lychee-v$LYCHEE_VERSION/$archive"
+          echo "$sha  $RUNNER_TEMP/$archive" | shasum -a 256 --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lychee-$target" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --all --check
+
+      - name: Check lints
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Check RustSec advisories
+        run: cargo audit
+
+      - name: Check dependency policy
+        run: cargo deny check
+
+      - name: Install pinned Corepack
+        shell: pwsh
+        run: |
+          $toolsRoot = Join-Path $env:RUNNER_TEMP flow-agent-node-tools
+          npm install --global --prefix $toolsRoot corepack@0.36.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toolsBin = Join-Path $toolsRoot bin
+          $toolsBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Enable Corepack
+        shell: pwsh
+        run: |
+          corepack enable
+          $packageManager = (Get-Content -Raw package.json | ConvertFrom-Json).packageManager
+          $expectedPnpm = $packageManager -replace '^pnpm@', ''
+          if ((pnpm --version) -ne $expectedPnpm) {
+            throw "pnpm $expectedPnpm must be active for CI gates"
+          }
+
+      - name: Install Node dev tools
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Node advisories
+        run: pnpm audit
+
+      - name: Render HTML docs
+        run: node scripts/check-html-render.mjs
+
+      - name: Check documentation links
+        shell: pwsh
+        run: |
+          $docsJson = node scripts/list-tracked-files.mjs '*.md' '*.html' ':(top,exclude)AGENTS.md' ':(top,exclude).agents/**' ':(top,exclude).codex/**'
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $docs = @($docsJson | ConvertFrom-Json)
+          lychee --no-progress --include-fragments -- @docs
+
+      - name: Select minimum Node
+        id: minimum-node
+        if: matrix.os == 'ubuntu-24.04'
+        shell: pwsh
+        run: |
+          $requirement = (Get-Content -Raw package.json | ConvertFrom-Json).engines.node
+          if ($requirement -notmatch '^>=(\d+\.\d+\.\d+)$') {
+            throw 'The Node requirement must declare one minimum version as >=x.y.z'
+          }
+          "version=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install minimum Node
+        if: matrix.os == 'ubuntu-24.04'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.minimum-node.outputs.version }}
+
+      - name: Check minimum Node tooling
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          test "$(node --version)" = "v${{ steps.minimum-node.outputs.version }}"
+          node scripts/run-python.mjs -m unittest discover -s tests -p "test_*.py"
+          node scripts/check-html-render.mjs
+
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, xcode-27]
+    steps:
+      - *checkout
+      - *node
+      - *mac-host
+
+      - *rust
+
+      - &test-tools
+        name: Install test tools
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.146,cargo-llvm-cov@0.9.1
+
+      - &linux-protection
+        name: Provision native Linux protection prerequisites
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap apparmor
+          sudo tee /etc/apparmor.d/flow-agent-bwrap-userns >/dev/null <<'APPARMOR'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          APPARMOR
+          sudo apparmor_parser --replace /etc/apparmor.d/flow-agent-bwrap-userns
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+
+      # A pull request runs the tests only in the native coverage job; main also runs them here.
+      - name: Run tests
+        if: github.event_name != 'pull_request'
+        run: >-
+          cargo nextest run
+          --no-fail-fast
+          --config 'target."cfg(all())".runner = ["node", "../../scripts/run-isolated-rust-test.mjs"]'
+          --locked
+          --workspace
+          --all-targets
+          --all-features
+
+      - name: Run Rustdoc tests
+        run: >-
+          cargo --config .cargo/test-isolation.toml test
+          --locked
+          --workspace
+          --all-features
+          --doc
+
+  flow-agent:
+    name: Flow Agent acceptance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, xcode-27]
+    steps:
+      - *checkout
+      - *node
+      - *mac-host
+
+      - name: Establish experimental Mac unprotected red control
+        if: matrix.os == 'xcode-27' && github.event_name == 'workflow_dispatch' && inputs.mac_flow_owned_write_protection_evaluation
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          if python3 scripts/probe-macos-flow-owned-write-protection.py --mode baseline; then
+            echo 'Unprotected control unexpectedly satisfied the guard assertions' >&2
+            exit 1
+          else
+            probe_status=$?
+            test "$probe_status" -eq 1
+          fi
+
+      - name: Evaluate experimental Mac profile and launcher (not release proof)
+        if: matrix.os == 'xcode-27' && github.event_name == 'workflow_dispatch' && inputs.mac_flow_owned_write_protection_evaluation
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          probe_status=0
+          for probe_mode in profile guarded-launch host-build lifecycle-baseline lifecycle; do
+            if python3 scripts/probe-macos-flow-owned-write-protection.py --mode "$probe_mode"; then
+              result=0
+            else
+              result=$?
+            fi
+            printf '%s exit_code=%s\n' "$probe_mode" "$result"
+            if (( result > probe_status )); then probe_status=$result; fi
+          done
+          exit "$probe_status"
+
+      - name: Compare native App Sandbox (not release proof)
+        if: matrix.os == 'xcode-27' && github.event_name == 'workflow_dispatch' && inputs.mac_flow_owned_write_protection_evaluation && !cancelled()
+        timeout-minutes: 6
+        run: python3 scripts/probe-macos-app-sandbox.py
+
+      - name: Run M1.2 installer contract tests
+        run: node scripts/run-python.mjs -m unittest install.tests.test_install install.tests.test_readiness
+
+      - name: Run privileged M1.2 installer acceptance
+        timeout-minutes: 2
+        run: >-
+          sudo -n -- /usr/bin/env PATH="$PATH" SUDO_USER="$(id -un)"
+          node scripts/run-python.mjs -m unittest
+          install.tests.test_readiness.ReadinessContractTest.privileged_installer_acceptance
+
+      - *rust
+
+      - name: Check Flow build targets
+        shell: pwsh
+        run: |
+          $targetTest = Join-Path $env:RUNNER_TEMP flow-build-targets.exe
+          rustc --test --edition 2024 --deny warnings flow-agent/build.rs -o $targetTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $targetTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install acceptance tools
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.146,cargo-llvm-cov@0.9.1
+
+      - *linux-protection
+
+      - &native-artifacts
+        name: Build native installation artifacts
+        shell: bash
+        run: |
+          cargo build --locked --release -p flow-agent-cli -p flow-agent-executor --target-dir target/m12-standard
+          cargo build --locked --release -p flow-agent-cli --features m12-install-acceptance --target-dir target/m12-acceptance
+          target/m12-standard/release/flow-executor --probe |
+            python3 -c 'import json, sys; probe=json.load(sys.stdin); assert probe["ready"] is True, probe'
+
+      - name: Stage native Executor installation
+        shell: python
+        run: |
+          import os, pathlib, shutil, tempfile
+          installation = pathlib.Path(tempfile.mkdtemp(prefix="m12-executor-", dir=os.environ["RUNNER_TEMP"])).resolve()
+          executor = installation / "flow-executor"
+          # Cargo artifacts can have aliases in deps; install distinct bytes before admission.
+          shutil.copyfile("target/m12-standard/release/flow-executor", executor)
+          executor.chmod(0o755)
+          assert executor.stat().st_nlink == 1
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"M12_INSTALLED_EXECUTOR={executor}\n")
+
+      - name: Run native release Executor acceptance
+        shell: bash
+        run: |
+          FLOW_EXECUTOR_UNDER_TEST="$M12_INSTALLED_EXECUTOR" \
+            cargo nextest run --locked -p flow-agent-executor --test native_contract --test native_flow_owned_write_protection
+
+      - name: Run public Custom Executor conformance
+        shell: bash
+        run: |
+          cargo run --locked -p flow-agent-core --features m12-startup-evidence \
+            --example custom_executor_conformance -- \
+            --executor "$M12_INSTALLED_EXECUTOR"
+
+      - name: Run M1.2 executor startup evidence
+        id: m12_startup_evidence
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p target/m12-startup
+          cargo run --locked -p flow-agent-core --release \
+            --features m12-startup-evidence --example m12_executor_startup \
+            -- --executor "$M12_INSTALLED_EXECUTOR" \
+            > target/m12-startup/m12-executor-startup.jsonl
+
+      - name: Upload M1.2 executor startup evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m12-executor-startup-evidence-${{ matrix.os }}
+          path: target/m12-startup/m12-executor-startup.jsonl
+          if-no-files-found: error
+
+      - name: Enforce M1.2 executor startup evidence
+        if: always() && steps.m12_startup_evidence.outcome != 'success'
+        shell: bash
+        run: exit 1
+
+  flow-coverage:
+    name: Flow Agent coverage (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, xcode-27]
+    steps:
+      - *checkout
+      - *node
+      - *mac-host
+
+      - *rust
+      - *test-tools
+      - *linux-protection
+      - *native-artifacts
+
+      - name: Package native download
+        shell: bash
+        run: |
+          case "$(uname -s)" in
+            Linux) platform=ubuntu-24.04-x86_64 ;;
+            Darwin) platform=macos-27-aarch64 ;;
+            *) exit 1 ;;
+          esac
+          node scripts/run-python.mjs scripts/package_flow_agent.py \
+            --binaries target/m12-standard/release --platform "$platform" \
+            --output target/m12-download
+
+      - name: Check native coverage and installation acceptance
+        shell: bash
+        run: |
+          eval "$(cargo llvm-cov show-env --sh)"
+          cargo llvm-cov clean --workspace
+          cargo build --locked -p flow-agent-cli -p flow-agent-executor
+          export M12_COVERAGE_BIN_DIR="$CARGO_LLVM_COV_TARGET_DIR/debug"
+          /bin/sh scripts/run-m12-installer-acceptance.sh
+          cargo nextest run --no-fail-fast \
+            --config 'target."cfg(all())".runner = ["node", "../../scripts/run-isolated-rust-test.mjs"]' \
+            --locked --workspace --all-targets --all-features
+          /bin/sh scripts/run-m12-readiness-negatives.sh
+          cargo llvm-cov report --fail-under-lines 85 \
+            --ignore-filename-regex "$COVERAGE_EXCLUSIONS" --show-missing-lines
+
+      - name: Retain tested native download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flow-agent-download-${{ matrix.os }}
+          path: target/m12-download/
+          if-no-files-found: error
+
+  m11-evidence:
+    name: M1.1 performance evidence
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *node
+      - *rust
+
+      - name: Run M1.1 performance evidence
+        id: m11_evidence
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p target/m11-performance
+          cargo run --locked -p flow-agent-core --release \
+            --features m11-budget-evidence --example m11_budgets \
+            > target/m11-performance/m11-performance-evidence.jsonl
+
+      - name: Upload M1.1 performance evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m11-performance-evidence
+          path: target/m11-performance/m11-performance-evidence.jsonl
+          if-no-files-found: error
+
+      - name: Enforce M1.1 evidence integrity
+        if: always() && steps.m11_evidence.outcome != 'success'
+        shell: bash
+        run: exit 1
+
+  # Branch protection requires these two names; each passes only when every job passed.
+  gates:
+    name: Flow Agent gates (${{ matrix.os }}) [${{ github.event_name }}]
+    needs: [checks, test, flow-agent, flow-coverage, m11-evidence]
+    if: always()
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, xcode-27]
+    steps:
+      - name: Require every job
+        shell: python
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          failed = [job for job, need in needs.items() if need["result"] != "success"]
+          print(*(f"{job}: {need['result']}" for job, need in needs.items()), sep="\n")
+          if failed:
+              sys.exit(f"Failed or not run: {', '.join(failed)}")

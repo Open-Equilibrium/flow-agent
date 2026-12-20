@@ -1,0 +1,24 @@
+# Build artifacts. Cargo.lock is intentionally tracked.
+**/target/
+flow-agent/fixtures/**/out/
+# Node artifacts; Flow Agent has no Node product-runtime dependency.
+node_modules/
+.pnpm-store/
+
+# Secrets / local environment — never commit (see SECURITY.md)
+.env
+.env.*
+*.local
+
+# Python bytecode
+__pycache__/
+*.pyc
+.tmp/
+
+# OS cruft
+.DS_Store
+
+# Editor / IDE local files
+*.swp
+.idea/
+.vscode/

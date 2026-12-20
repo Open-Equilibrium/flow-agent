@@ -1,0 +1,4 @@
+flow:
+  id: hello-flow
+  name: HelloFlow
+  phase_refs: [inspect, summarize]

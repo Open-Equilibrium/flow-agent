@@ -1,0 +1,5 @@
+# The process-death matrix runs child processes and durable writes for minutes. It holds two test
+# threads, one for itself and one for its load, so every test beside it keeps its own core.
+[[profile.default.overrides]]
+filter = 'test(crash_matrix)'
+threads-required = 2

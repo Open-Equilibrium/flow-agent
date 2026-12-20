@@ -1,0 +1,5 @@
+# Store text as LF and check out LF on every platform.
+* text=auto eol=lf
+
+# Hostile-definition corpus case whose bytes are CRLF by design (core/core-script)
+core/core-script/fixtures/hostile-yaml/crlf-line-endings.yaml -text

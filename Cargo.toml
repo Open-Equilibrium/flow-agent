@@ -1,0 +1,42 @@
+[workspace]
+members = [
+    "core/core-policy",
+    "core/core-script",
+    "flow-agent/flow-agent-cli",
+    "flow-agent/flow-agent-core",
+    "flow-agent/flow-agent-executor",
+    "proto/proto",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Open-Equilibrium/flow-agent"
+publish = false
+
+[workspace.dependencies]
+cap-fs-ext = { version = "=4.0.3", default-features = false, features = ["std"] }
+cap-std = { version = "=4.0.3", default-features = false }
+core-policy = { path = "core/core-policy", version = "0.0.0" }
+core-script = { path = "core/core-script", version = "0.0.0" }
+flow-agent-core = { path = "flow-agent/flow-agent-core", version = "0.0.0" }
+noyalib = { version = "=0.0.65", default-features = false, features = ["std"] }
+proto = { path = "proto/proto", version = "0.0.0" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_ignored = "=0.1.14"
+serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
+sha2 = { version = "=0.11.3", default-features = false }
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+regex = { version = "=1.13.2", default-features = false, features = ["perf", "std", "unicode"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["form", "json", "rustls-no-provider"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process"] }
+signal-hook = { version = "=0.4.6", default-features = false, features = ["iterator"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+unicode-normalization = "=0.1.26"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
